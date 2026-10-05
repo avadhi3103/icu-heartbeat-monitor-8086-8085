@@ -40,6 +40,8 @@ touching the IVT; the hook performs the same sequence so INT 60h and type 0
 vector through the IVT exactly as on an 8086.
 """
 
+import ctypes
+
 from unicorn import (Uc, UcError, UC_ARCH_X86, UC_MODE_16, UC_HOOK_INSN,
                      UC_HOOK_INTR, UC_PROT_ALL)
 from unicorn.x86_const import (
@@ -86,7 +88,23 @@ class Cpu8086Host:
         uc.hook_add(UC_HOOK_INSN, self._hook_in, None, 1, 0, UC_X86_INS_IN)
         uc.hook_add(UC_HOOK_INSN, self._hook_out, None, 1, 0, UC_X86_INS_OUT)
         uc.hook_add(UC_HOOK_INTR, self._hook_intr)
-        self._pending_error = None
+        # Fast register reads straight through the C API: run() needs CS:IP
+        # before every sub-slice and the binding's reg_read is comparatively slow.
+        try:
+            from unicorn.unicorn_py3.unicorn import uclib
+            self._uc_reg_read = uclib.uc_reg_read
+            self._uch = uc._uch
+            self._regbuf = ctypes.c_uint64(0)
+            self._regbuf_ref = ctypes.byref(self._regbuf)
+        except (ImportError, AttributeError):
+            self._uc_reg_read = None
+
+    def _rd(self, reg):
+        if self._uc_reg_read is None:
+            return self.uc.reg_read(reg)
+        self._regbuf.value = 0
+        self._uc_reg_read(self._uch, reg, self._regbuf_ref)
+        return self._regbuf.value
 
     # ------------------------------------------------------------------ I/O
     def _hook_in(self, uc, port, size, user_data):
@@ -159,7 +177,7 @@ class Cpu8086Host:
 
     @property
     def interrupts_enabled(self):
-        return bool(self.uc.reg_read(UC_X86_REG_EFLAGS) & FLAG_IF)
+        return bool(self._rd(UC_X86_REG_EFLAGS) & FLAG_IF)
 
     def nmi(self):
         """Type-2 non-maskable interrupt: taken regardless of IF."""
@@ -182,11 +200,8 @@ class Cpu8086Host:
     # ---------------------------------------------------------------- running
     def run(self, count=INSTR_PER_MS):
         """Execute `count` instructions starting at CS:IP."""
-        uc = self.uc
-        cs = uc.reg_read(UC_X86_REG_CS)
-        ip = uc.reg_read(UC_X86_REG_IP)
-        begin = cs * 16 + ip                   # Unicorn takes a linear address
-        uc.emu_start(begin, MEM_SIZE + 1, 0, count)
+        begin = (self._rd(UC_X86_REG_CS) << 4) + (self._rd(UC_X86_REG_IP) & 0xFFFF)
+        self.uc.emu_start(begin, MEM_SIZE + 1, 0, count)   # Unicorn wants a linear address
         self.instructions += count
 
     # ------------------------------------------------------------- inspection

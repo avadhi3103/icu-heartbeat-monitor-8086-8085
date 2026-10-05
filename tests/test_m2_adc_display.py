@@ -12,7 +12,7 @@ def decode(pattern):
 
 
 def set_counts(sys_, ch, counts):
-    sys_.adc.inputs[ch] = counts / 255 * 5.0
+    sys_.plant.faults.sensor_stuck[ch] = counts     # transmitter pinned to a value
 
 
 @pytest.mark.parametrize("counts", [0, 17, 119, 153, 170, 255])

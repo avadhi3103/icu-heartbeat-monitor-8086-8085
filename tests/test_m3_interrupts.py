@@ -22,7 +22,7 @@ def test_ivt_filled_by_program():
 
 def test_ten_hz_sampling_and_heartbeat():
     s = System()
-    s.adc.inputs[0] = 119 / 255 * 5
+    s.plant.faults.sensor_stuck[0] = 119
     hb = []
     s.run_ms(5)
     for _ in range(1000):
