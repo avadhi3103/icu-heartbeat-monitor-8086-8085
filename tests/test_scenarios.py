@@ -58,6 +58,37 @@ def test_2_cooling_failure_trips_irq1_within_one_slice():
     assert s.log.find("8086", "TRIP overtemperature")
 
 
+# --------------------------------------------------------------- scenario 3
+def test_3_estop_during_overtemp_nmi_first_and_8085_trap_drops_relay():
+    s = running()
+    assert s.relay
+    s.plant.T = 101.0                              # overtemp comparator trips ...
+    s.set_estop(True)                              # ... in the same slice as E-stop
+    s.step_ms()
+    assert s.comparators.overtemp.out and s.pic.irr & 0x02
+    assert not s.relay                             # 8085 TRAP -> SOD = 0 this slice
+    s.run_ms(5)
+    host = [t for _, src, t in s.log if src == "HOST"]
+    i_nmi = host.index("NMI -> type 02h (IVT 0008h)")
+    i_irq1 = next(i for i, t in enumerate(host) if t.startswith("INTA -> type 51h"))
+    assert i_nmi < i_irq1                          # NMI serviced before IRQ1
+    assert s.log.find("8085", "TRAP acknowledged")
+    assert s.mode == "ESTOP"                       # IRQ1 ISR does not override ESTOP
+    a = s.actuators()
+    assert not (a.pump or a.heater or a.cooling or a.relief) and a.inlet == a.outlet == 0
+    assert s.port_b & PB_ALARM
+
+    # recovery: E-stop released, heartbeats continue -> 8085 re-energises after 1 s
+    s.plant.T = 60.0
+    s.set_estop(False)
+    t0 = s.time_ms
+    assert s.run_until(lambda: s.relay, 1500) is not None
+    assert 1000 <= s.time_ms - t0 <= 1100
+    s.press("RESET")
+    s.run_ms(300)
+    assert s.mode == "IDLE"
+
+
 # --------------------------------------------------------------- scenario 4
 def test_4_timer_irq_during_safety_isr_stays_pending_until_iret():
     s = running()
@@ -149,3 +180,37 @@ def test_logger_ring_buffer_entries():
     entry = s.ram("LOG_BUF", 8)[4:8]
     assert entry[1] == 1                               # mode RUN when START logged
     assert s.ram_word("LOG_COUNT") == len(codes)
+
+
+# --------------------------------------------------------------- scenario 7
+def test_7_8086_hang_8085_cuts_power_within_500_to_600ms():
+    s = running()
+    # inject right after a heartbeat edge reached the 8085
+    assert s.run_until(lambda: s.last_heartbeat_ms == s.time_ms, 500) is not None
+    hb = s.last_heartbeat_ms
+    s.inject_hang()
+    t_hang = s.time_ms
+    assert s.run_until(lambda: not s.relay, 1000) is not None
+    assert s.last_heartbeat_ms == hb               # no heartbeat since the hang
+    assert 500 <= s.relay_drop_ms - t_hang <= 600
+    assert 500 <= s.relay_drop_ms - hb <= 600
+    a = s.actuators()
+    assert not (a.pump or a.heater or a.cooling or a.relief)
+    assert a.inlet == 0 and a.outlet == 0 and not a.powered
+    assert s.wd_ram("STATE") == 1
+    assert s.ram_word("TICKS") > 0                 # IRQ4 still runs: only main loop hung
+    s.run_ms(3000)
+    assert not s.relay                             # stays locked: no heartbeat
+
+
+# --------------------------------------------------------------- scenario 8
+def test_8_nasm_rejects_non_8086_instruction(tmp_path):
+    from tools import build
+    src = tmp_path / "bad.asm"
+    src.write_text("bits 16\ncpu 8086\norg 0\n    push 5\n")
+    r = build.nasm(str(src), str(tmp_path / "bad.bin"))
+    assert r.returncode != 0
+    assert "8086" in (r.stdout + r.stderr) or "not supported" in (r.stdout + r.stderr)
+    ok = tmp_path / "ok.asm"
+    ok.write_text("bits 16\ncpu 8086\norg 0\n    mov ax, 5\n    push ax\n")
+    assert build.nasm(str(ok), str(tmp_path / "ok.bin")).returncode == 0

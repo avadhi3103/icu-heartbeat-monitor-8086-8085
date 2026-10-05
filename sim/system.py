@@ -19,6 +19,7 @@ One call to step_ms() = 1 ms of simulated time:
 """
 
 from sim.bus import Bus
+from sim.cpu8085 import Cpu8085
 from sim.cpu8086_host import Cpu8086Host, INSTR_PER_MS
 from sim.eventlog import EventLog
 from sim.periph.adc0809 import ADC0809
@@ -29,11 +30,13 @@ from sim.periph.pit8254 import PIT8254
 from sim.periph.ppi8255 import PPI8255
 from sim.plant import Actuators, Plant
 from tools import build
+from tools.asm8085 import read_symbols
 
 SUB_SLICES = 10                               # 10 x 500 instructions = 1 ms
 SUB_INSTR = INSTR_PER_MS // SUB_SLICES
 SUB_US = 1000 // SUB_SLICES
 PIT_CLK_PER_MS = 100                          # CLK0 = 100 kHz
+T_STATES_PER_MS = 3000                        # 8085 at 3 MHz
 BUTTON_HOLD_MS = 200                          # a "press" holds the line this long
 BUTTONS = {"START": 0x20, "STOP": 0x40, "RESET": 0x80}
 MODES = {0: "IDLE", 1: "RUN", 2: "TRIPPED", 3: "ESTOP"}
@@ -49,14 +52,14 @@ EVENTS = {
 
 
 class System:
-    def __init__(self, ctrl_bin=build.CTRL_BIN, plant=None):
+    def __init__(self, ctrl_bin=build.CTRL_BIN, plant=None, wd_bin=build.WD_BIN):
         self.time_ms = 0
         self.log = EventLog()
         self.log.clock = lambda: self.time_ms
         self.bus = Bus(self.log)
         self.plant = plant or Plant()
         self.comparators = TripComparators()
-        self.relay = True                      # master power relay (8085 SOD)
+        self.relay = False                     # master power relay (8085 SOD)
         self.estop = False                     # E-stop line (1 = pressed)
         self._estop_prev = False
         self.buttons = 0                       # PC5-PC7 levels
@@ -91,6 +94,16 @@ class System:
             self.cpu = Cpu8086Host(self.bus, f.read(), self.log)
         self.symbols = build.parse_map()
         self._log_seen = 0
+
+        # 8085 safety watchdog: independent CPU with its own program
+        self.wd = Cpu8085()
+        with open(wd_bin, "rb") as f:
+            self.wd.load(f.read())
+        self.wd_symbols = read_symbols(wd_bin[:-4] + ".sym")
+        self.wd.on_interrupt = self._wd_interrupt
+        self.wd.on_sod = self._wd_sod
+        self.last_heartbeat_ms = None          # last RST 7.5 acknowledged by the 8085
+        self.relay_drop_ms = None
 
     # ---------------------------------------------------------------- wiring
     def _ppiA_port_c_pins(self):
@@ -149,7 +162,30 @@ class System:
         self.drain_8086_log()
 
     def step_watchdog(self):
-        """8085 watchdog slot (wired in milestone M5)."""
+        """Present the wires to the 8085 and run it for 1 ms (3000 T-states)."""
+        wd = self.wd
+        wd.set_rst75(bool(self.port_b & 0x80))      # PB7 heartbeat -> RST 7.5
+        wd.set_trap(self.estop)                     # E-stop -> TRAP
+        wd.sid = 1 if self.estop else 0             # E-stop -> SID (read by RIM)
+        wd.run(T_STATES_PER_MS)
+        self.relay = bool(wd.sod)                   # SOD -> master power relay
+
+    def _wd_interrupt(self, name, vector):
+        if name == "RST7.5":
+            self.last_heartbeat_ms = self.time_ms
+        else:
+            self.log.add("8085", f"{name} acknowledged -> vector {vector:04X}h")
+            self.log.add("HOST", f"TRAP -> 8085 vector {vector:04X}h")
+
+    def _wd_sod(self, level):
+        if level:
+            self.log.add("8085", "SOD = 1: master relay ENERGISED")
+        else:
+            self.relay_drop_ms = self.time_ms
+            self.log.add("8085", "SOD = 0: master relay DROPPED, actuators de-energised")
+
+    def wd_ram(self, name):
+        return self.wd.mem[self.wd_symbols[name]]
 
     def service_interrupts(self):
         """Sample NMI (rising edge, ignores IF), then INTR (needs IF = 1)."""
