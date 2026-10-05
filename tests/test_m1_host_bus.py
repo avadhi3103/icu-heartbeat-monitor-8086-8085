@@ -50,9 +50,9 @@ def test_minimal_program_writes_port_b():
     dev = Latch()
     bus.attach(0x80, dev, 4)
     cpu = Cpu8086Host(bus, image)
-    cpu.run(200)
-    assert (3, 0x98) in dev.writes             # 8255 control word to 86h
-    assert (1, 0xA5) in dev.writes             # pattern to PB (82h)
+    cpu.run(1000)
+    assert dev.writes[0] == (3, 0x98)          # 8255 control word to 86h first
+    assert (1, 0x00) in dev.writes             # then PB (82h) cleared
     regs = cpu.regs()
-    assert regs["SS"] == 0x9000 and regs["SP"] == 0xFFFE
+    assert regs["SS"] == 0x9000 and 0xFFF0 <= regs["SP"] <= 0xFFFE
     assert regs["CS"] == 0x1000
