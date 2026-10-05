@@ -5,12 +5,15 @@ from sim.cpu8086_host import Cpu8086Host, INSTR_PER_MS
 from sim.eventlog import EventLog
 from sim.periph.adc0809 import ADC0809
 from sim.periph.dac import DACLatch
+from sim.periph.pic8259 import PIC8259
+from sim.periph.pit8254 import PIT8254
 from sim.periph.ppi8255 import PPI8255
 from tools import build
 
 SUB_SLICES = 10                               # 10 x 500 instructions = 1 ms
 SUB_INSTR = INSTR_PER_MS // SUB_SLICES
 SUB_US = 1000 // SUB_SLICES
+PIT_CLK_PER_MS = 100                          # CLK0 = 100 kHz
 
 
 class System:
@@ -31,6 +34,15 @@ class System:
         self.ppiA.pins_c = self._ppiA_port_c_pins
         self.ppiA.on_c = self._ppiA_port_c_out
 
+        # 8259 PIC and 8254 PIT; OUT0 drives IR4
+        self.pic = PIC8259(self.log)
+        self.pit = PIT8254()
+        self.pit.counters[0].on_out = lambda level: self.pic.set_irq(4, level)
+        self.estop = False                     # E-stop line (1 = pressed)
+        self._estop_prev = False
+
+        self.bus.attach(0x20, self.pic, 2, "8259")
+        self.bus.attach(0x40, self.pit, 4, "8254")
         self.bus.attach(0x80, self.ppiA, 4, "8255-A")
         self.bus.attach(0xA0, self.ppiB, 4, "8255-B")
         self.bus.attach(0x90, self.dac_inlet, 1, "DAC-inlet")
@@ -49,10 +61,20 @@ class System:
 
     # -------------------------------------------------------------- stepping
     def step_ms(self):
+        """One 1 ms slice: 5000 instructions, then hardware, then interrupts."""
         for _ in range(SUB_SLICES):
             self.cpu.run(SUB_INSTR)
             self.adc.advance(SUB_US)
         self.time_ms += 1
+        self.pit.clock(0, PIT_CLK_PER_MS)
+        self.service_interrupts()
+
+    def service_interrupts(self):
+        """Sample NMI (rising edge, ignores IF), then INTR (needs IF = 1)."""
+        if self.estop and not self._estop_prev:
+            self.cpu.nmi()
+        self._estop_prev = self.estop
+        self.cpu.intr(self.pic)
 
     def run_ms(self, ms):
         for _ in range(ms):

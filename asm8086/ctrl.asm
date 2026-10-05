@@ -20,7 +20,22 @@ PPIB_CTRL   equ 0A6h
 DAC_INLET   equ 90h                 ; inlet valve DAC latch
 DAC_OUTLET  equ 92h                 ; outlet valve DAC latch
 
-PPIA_CW     equ 98h                 ; 1 00 1 1 0 0 0: mode 0, PA in, PCU in, PB out, PCL out
+PIC_CMD     equ 20h                 ; 8259 A0 = 0
+PIC_DATA    equ 22h                 ; 8259 A0 = 1
+PIT_C0      equ 40h                 ; 8254 counter 0
+PIT_C1      equ 42h
+PIT_C2      equ 44h
+PIT_CTRL    equ 46h
+
+ICW1        equ 13h                 ; 0001 0011: edge-triggered, single, ICW4 needed
+ICW2        equ 50h                 ; vector base: IR0..IR7 -> types 50h..57h
+ICW4        equ 01h                 ; 8086/88 mode, normal (non-auto) EOI
+OCW1_MASK   equ 0E0h                ; 1110 0000: IR0-IR4 unmasked
+OCW2_EOI    equ 20h                 ; non-specific EOI
+PIT_CW0     equ 34h                 ; 00 11 010 0: counter 0, LSB then MSB, mode 2, binary
+PIT_COUNT   equ 10000               ; 2710h: 100 kHz / 10000 = 10 Hz (100 ms)
+
+PPIA_CW     equ 98h                ; 1 00 1 1 0 0 0: mode 0, PA in, PCU in, PB out, PCL out
 PPIB_CW     equ 80h                 ; 1 00 0 0 0 0 0: mode 0, all ports output
 BSR_SOC_SET equ 07h                 ; BSR: 0 xxx 011 1 -> set PC3   (ALE+SOC high)
 BSR_SOC_RST equ 06h                 ; BSR: 0 xxx 011 0 -> reset PC3 (ALE+SOC low)
@@ -45,6 +60,13 @@ CH_LEVEL    equ 2
 CH_FLOW     equ 3
 N_CHANNELS  equ 4
 EOC_TIMEOUT equ 1000                ; polls (~4 instructions each) before giving up
+POLL_DELAY  equ 1000                ; main-loop poll interval (LOOP iterations)
+
+; Operating modes
+MODE_IDLE   equ 0
+MODE_RUN    equ 1
+MODE_TRIPPED equ 2
+MODE_ESTOP  equ 3
 
 ; ----------------------------------------------------------------------------
 ; RAM state block at DS:0200h (the GUI reads it; control flows through ports)
@@ -95,6 +117,14 @@ RESET_ENTRY:
 ;               0    1    2    3    4    5    6    7    8    9
 SEG7_TABLE: db 3Fh, 06h, 5Bh, 4Fh, 66h, 6Dh, 7Dh, 07h, 7Fh, 6Fh
 
+; Interrupt vectors installed by INIT_IVT: {type, handler offset}
+IVT_TABLE:
+        db 02h
+        dw NMI_ISR                  ; NMI: E-stop
+        db 54h
+        dw TIMER_ISR                ; IRQ4: 8254 OUT0 tick
+IVT_COUNT equ ($-IVT_TABLE)/3
+
         times STATE_BASE-($-$$) db 0
 STATE_AREA:
         times 0300h-($-$$) db 0     ; reserved for the RAM state block
@@ -111,12 +141,152 @@ START:
         mov ss, ax
         mov sp, 0FFFEh
         call CLEAR_RAM
+        call INIT_IVT
         call INIT_8255A
         call INIT_8255B
+        call INIT_8259
+        call INIT_8254
+        sti                         ; from here on IRQ4 ticks arrive every 100 ms
+
 MAIN_LOOP:
+        xor al, al
+        xchg al, [SAMPLE_DUE]       ; atomic test-and-clear: an IRQ4 cannot slip
+        or al, al                   ; in between reading and clearing the flag
+        jz .wait
         call READ_ALL_SENSORS
         call UPDATE_DISPLAY
+        call TOGGLE_HEARTBEAT       ; heartbeat only from the main loop
+        call SNAPSHOT_STATE
+.wait:
+        mov cx, POLL_DELAY          ; poll interval / button debounce
+.dly:   loop .dly
         jmp MAIN_LOOP
+
+; ----------------------------------------------------------------------------
+; INIT_IVT - fill the interrupt vector table at 0000:0000 from IVT_TABLE
+;   in : -      out: IVT[type] = CS:handler for every table entry
+;   clobbers: AX, BX, CX, SI
+; ----------------------------------------------------------------------------
+INIT_IVT:
+        push es
+        xor ax, ax
+        mov es, ax                  ; ES -> segment 0000h (the IVT)
+        mov si, IVT_TABLE
+        mov cx, IVT_COUNT
+.next:
+        mov bl, [si]                ; register indirect: vector type
+        xor bh, bh
+        shl bx, 1                   ; 8086 shifts by 1 or by CL only,
+        shl bx, 1                   ; so two shifts give BX = type * 4
+        mov ax, [si+1]              ; indexed: handler offset
+        mov [es:bx], ax             ; IVT word 0 = IP
+        mov [es:bx+2], cs           ; based: IVT word 1 = CS
+        add si, 3
+        loop .next
+        pop es
+        ret
+
+; ----------------------------------------------------------------------------
+; INIT_8259 - ICW1, ICW2, (no ICW3: single), ICW4, then OCW1 mask
+;   in : -      out: PIC ready, IR0-IR4 enabled      clobbers: AL
+; ----------------------------------------------------------------------------
+INIT_8259:
+        mov al, ICW1
+        out PIC_CMD, al             ; ICW1 -> A0 = 0
+        mov al, ICW2
+        out PIC_DATA, al            ; ICW2 -> A0 = 1 (type base 50h)
+        mov al, ICW4
+        out PIC_DATA, al            ; ICW4 -> A0 = 1 (8086 mode, normal EOI)
+        mov al, OCW1_MASK
+        out PIC_DATA, al            ; OCW1 -> IMR
+        ret
+
+; ----------------------------------------------------------------------------
+; INIT_8254 - counter 0, mode 2, count 10000: OUT0 pulses every 100 ms
+;   in : -      out: timer running           clobbers: AX
+; ----------------------------------------------------------------------------
+INIT_8254:
+        mov al, PIT_CW0
+        out PIT_CTRL, al
+        mov ax, PIT_COUNT
+        out PIT_C0, al              ; LSB first
+        mov al, ah
+        out PIT_C0, al              ; then MSB
+        ret
+
+; ----------------------------------------------------------------------------
+; TOGGLE_HEARTBEAT - flip PB7 once per processed tick (main loop only, so a
+; hung main loop stops the heartbeat even though IRQ4 keeps firing)
+;   in : HB, OUT_IMG     out: PB written      clobbers: AL
+; ----------------------------------------------------------------------------
+TOGGLE_HEARTBEAT:
+        xor byte [HB], PB_HBEAT
+        cli
+        mov al, [OUT_IMG]
+        and al, ~PB_HBEAT & 0FFh
+        or al, [HB]
+        mov [OUT_IMG], al
+        out PPIA_PB, al
+        sti
+        ret
+
+; ----------------------------------------------------------------------------
+; SNAPSHOT_STATE - copy the 32-byte live block to SNAPSHOT with REP MOVSB
+;   (interrupts off so the copy is consistent: REP MOVSB is interruptible)
+;   in : -      out: SNAPSHOT = live block      clobbers: CX, SI, DI
+; ----------------------------------------------------------------------------
+SNAPSHOT_STATE:
+        mov si, STATE_BASE          ; DS:SI source
+        mov di, SNAPSHOT            ; ES:DI destination
+        mov cx, LIVE_LEN
+        cld
+        cli
+        rep movsb
+        sti
+        ret
+
+; ============================================================================
+; Interrupt service routines
+; ============================================================================
+
+; ----------------------------------------------------------------------------
+; TIMER_ISR - type 54h (IRQ4, 8254 OUT0), lowest priority. A few instructions.
+;   CS: overrides make it independent of the interrupted code's DS.
+;   in : -      out: SAMPLE_DUE = 1, TICKS++, EOI      clobbers: none
+; ----------------------------------------------------------------------------
+TIMER_ISR:
+        push ax
+        mov byte [cs:SAMPLE_DUE], 1
+        inc word [cs:TICKS]
+        mov al, OCW2_EOI
+        out PIC_CMD, al
+        pop ax
+        iret
+
+; ----------------------------------------------------------------------------
+; NMI_ISR - type 2, E-stop. Not routed through the 8259: no EOI.
+;   in : -      out: MODE = ESTOP, outputs off, alarm on    clobbers: none
+; ----------------------------------------------------------------------------
+NMI_ISR:
+        push ax
+        push ds
+        mov ax, cs
+        mov ds, ax
+        mov byte [MODE], MODE_ESTOP
+        inc byte [NMI_SEQ]
+        in al, PPIA_PB              ; read back the PB output latch
+        and al, PB_HBEAT            ; keep only the heartbeat level
+        or al, PB_ALARM
+        out PPIA_PB, al             ; pump, heater, cooling, relief off
+        mov [OUT_IMG], al
+        xor al, al
+        out DAC_INLET, al
+        out DAC_OUTLET, al
+        mov [DAC_IN], al
+        mov [DAC_OUT], al
+        pop ds
+        pop ax
+        iret
 
 ; ----------------------------------------------------------------------------
 ; CLEAR_RAM - zero the state block with REP STOSB

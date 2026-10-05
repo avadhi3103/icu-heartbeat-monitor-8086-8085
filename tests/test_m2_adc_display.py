@@ -22,7 +22,7 @@ def test_read_adc_and_display(counts):
     set_counts(s, 1, 40)
     set_counts(s, 2, 153)
     set_counts(s, 3, 200)
-    s.run_ms(10)
+    s.run_ms(150)                              # first IRQ4 tick at ~100 ms
     assert list(s.ram("RAW", 4)) == [counts, 40, 153, 200]
     assert s.ppiA.control == 0x98 and s.ppiB.control == 0x80
     degc = counts * 150 // 255
