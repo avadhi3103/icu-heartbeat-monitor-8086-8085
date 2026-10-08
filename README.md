@@ -1,127 +1,132 @@
-# 8086-Based Industrial Process Control System with an 8085 Safety Watchdog
+# ICU Heartbeat Monitor: 8086 vitals + 8085 alarm
 
-*A software simulation for the Microprocessor & Interfacing course
-(8085/8086, 8255, 8259, 8254, ADC/DAC interfacing).*
+*Microprocessor course project: an interactive 3D hospital room where the
+patient's vital signs are computed by real **8086** machine code and the
+alarm is raised by real **8085** machine code.*
 
-A heated chemical mixing tank is controlled by an **8086** whose program
-(`asm8086/ctrl.asm`) runs as real machine code in Unicorn. An independent
-**8085** (`asm8085/watchdog.asm`, run on a Python 8085 emulator) can remove
-plant power through a master relay. **All control, conversion, display
-encoding and safety logic is assembly.** Python only simulates hardware: the
-CPU hosts, the 8255/8259/8254/ADC0809/DAC chips, the wires, the comparators,
-the physical plant and a thin GUI.
+A patient lies on an ICU bed with a cut-away view of the heart, lungs, liver,
+kidneys and (X-ray) brain. Make any organ fail, or switch the ventilator on
+or off, and watch the bedside monitor react: heart rate, blood pressure,
+SpO₂, respiration rate, the ECG trace and the alarm.
 
 ```
-plant -> ADC0809 -> 8255-A -> 8086 -> 8255-A / DACs / 8255-B -> (relay) -> actuators -> plant
-comparators -> 8259 -> INTR      E-stop -> NMI + 8085 TRAP
-8086 PB7 heartbeat -> 8085 RST 7.5      8085 SOD -> master power relay
+ organ levels + ventilator ──► 8086 (vitals.asm) ──► HR, SYS, DIA, MAP, SpO2, RR, rhythm ──► monitor
+                                                       │ copied to a shared "mailbox"
+                                                       ▼
+                                                 8085 (alarm.asm) ──► alarm level + which vital ──► banner, lamp, sound
 ```
 
-## Requirements
+**Only the two processors are used**: no 8255, 8259, 8254, ADC or other
+support chips. Each second the simulator writes the inputs into memory, runs
+the CPU until `HLT`, and reads the results from memory.
 
-* Python 3.11+ (developed on 3.14)
-* `pip install unicorn PySide6 matplotlib pytest`
-* NASM: `apt install nasm` / `brew install nasm` / Windows: `winget install NASM.NASM`
-  (if `nasm` is not on PATH, the build looks in `%LOCALAPPDATA%\bin\NASM` and
-  `Program Files\NASM`, or set `NASM=/path/to/nasm`)
-* GNU make (`mingw32-make` on Windows) is optional: every target is a single
-  Python command.
+## Run it
 
-## Build, test, run
+Requirements: Python 3.11+, NASM, a modern browser (Chrome/Edge/Firefox) and
+an internet connection (Three.js is loaded from a CDN).
 
-| make target | without make | does |
-|-------------|--------------|------|
-| `make asm`  | `python -m tools.build` | `nasm -f bin -o build/ctrl.bin asm8086/ctrl.asm` + 8085 assembler -> `build/watchdog.bin` |
-| `make test` | `python -m pytest -q`   | 160 tests: chips, both CPUs, assembler, 8 scenarios, GUI smoke test (~1-3 min) |
-| `make run`  | `python -m gui.app`     | launches the front panel |
-
-On Windows replace `make` with `mingw32-make`. The test suite assembles the
-sources itself, so `pytest` alone always tests the current `.asm` files.
-
-## Repository layout
-
-```
-asm8086/ctrl.asm          8086 controller (NASM, cpu 8086)
-asm8085/watchdog.asm      8085 watchdog
-tools/asm8085.py          two-pass 8085 assembler (labels, ORG, EQU, DB, DW, DS, expressions)
-tools/build.py            builds both programs, finds NASM, parses the NASM map file
-sim/cpu8086_host.py       Unicorn 16-bit host, IN/OUT hooks, INTA / NMI / INT n sequences
-sim/cpu8085.py            8085 emulator (246 opcodes, flags, SIM/RIM, TRAP, RST 7.5 flip-flop, T-states)
-sim/bus.py                even-port I/O decoding, BUS ERROR logging
-sim/plant.py              tank physics + fault injection
-sim/system.py             board wiring and the 1 ms scheduler
-sim/periph/               ppi8255, pic8259, pit8254, adc0809, dac, comparators (+ status buffer)
-gui/app.py                PySide6 front panel
-tests/                    pytest suite
-docs/                     architecture, port map, interrupt map, viva questions
+```bash
+python -m tools.serve
 ```
 
-## Demo script (about 5 minutes, in the GUI)
+This assembles both programs, starts a local server and opens
+`http://localhost:8000`. Equivalent: `make run` (`mingw32-make run` on
+Windows). The page can't be opened by double-clicking `index.html`, because
+browsers block JavaScript modules on `file://`.
 
-1. **Start-up.** `make run`. The 8085 sets SOD = 1 and MASTER RELAY lights;
-   HEARTBEAT PB7 toggles every 100 ms. The event log shows `BOOT`. The 8259
-   panel shows `last INTA type 54h` (the IRQ4 tick) and the 8254 panel shows
-   counter 0 counting down from 10000.
-2. **Normal run.** Press **START**. Mode becomes RUN. The heater (PB1) and
-   pump (PB0) switch on and the inlet DAC follows `clamp(4 x (153 - level))`.
-   Click **5x**: in about 40 simulated seconds the temperature cycles between
-   68 and 72 C, the level settles near 58 %, and the 7-segment display
-   (drawn from the raw 8255-B bits) shows the °C value the 8086 computed with
-   MUL/DIV/AAM/XLAT.
-3. **Software warning, then hard trip.** Tick **Cooling failure / heater
-   runaway**. At 90 C the software layer logs a warning and turns cooling on
-   (it has failed). At 100 C the comparator fires **IRQ1 (type 51h)**: the log
-   shows `INTA -> type 51h`, `EOI IR1`, then the 8086's own
-   `TRIP overtemperature` entry. Mode is TRIPPED; in the port panel PB1
-   (heater) = 0, PB2 (cooling) = 1, PB3 (alarm) = 1 and the inlet DAC is 00h.
-4. **RESET refused.** Press **RESET** while the temperature is still above
-   97 C: `RESET REFUSED` is logged and the latches stay.
-5. **E-stop.** Press **E-STOP**. The 8086 takes the **NMI** (mode ESTOP) and
-   the 8085 takes **TRAP**: SOD = 0, MASTER RELAY drops, every actuator is
-   de-energised, so the runaway heater stops too. Untick the fault, release
-   E-STOP, and watch the 8085 GOODCNT count to 101: the relay comes back
-   after about 1 s of heartbeats. Press **RESET** (accepted once nothing is
-   active), then **START**.
-6. **Overpressure.** Tick **Blocked vent**. Pressure climbs; the 5 bar warning
-   blocks the heater; at 6 bar **IRQ0** opens the relief valve and the
-   pressure falls.
-7. **Sensor open circuit.** Tick **Sensor open-circuit** (any channel). The
-   ADC reads FFh and **IRQ3** puts the plant in its safe state with the
-   FAULT lamp on.
-8. **8086 crash.** Press **Power-cycle both CPUs**, **START**, then
-   **8086 HANG**. The host writes `EB FE` (`JMP $`) over `MAIN_LOOP`. The timer
-   ISR keeps running (TICKS still increases) but the heartbeat stops. WDCNT
-   in the 8085 panel counts down and about 500 ms later SOD drops and every
-   actuator is off. Only the independent processor could have done this.
-9. **Single-step.** Press **Pause** and **Step 100 ms** to step one sampling
-   tick at a time while watching the registers of both CPUs.
+Tests (need `pip install unicorn pytest`; Node.js optional for the JS check):
 
-The same scenarios run automatically in `tests/test_scenarios.py`.
+```bash
+python -m pytest -q
+```
 
-## Timing model and approximations
+## Using the app
 
-* 8086: 5 MHz assumed, and **5,000 instructions are counted as 1 ms**
-  whatever the instructions are. A real 8086 needs several clocks per
-  instruction, so busy-wait loops run faster than on real hardware. All
-  control timing comes from the 8254, so the control behaviour is not
-  affected.
-* NMI and INTR are sampled at 1 ms slice boundaries, as the specification
-  asks, so interrupt latency is at most one slice.
-* The slice runs as 10 sub-slices of 500 instructions so that ADC EOC can be
-  timed: EOC stays low for 100-200 µs.
-* 8085: 3 MHz, standard T-state table, 3,000 T-states per slice. Its input
-  pins are sampled once per slice. The DCR/JNZ delay loop is fast-forwarded
-  with identical cycles (tested against single-stepping). The watchdog's
-  main loop is calibrated to exactly 30,000 T = 10 ms.
-* 8254 CLK0 is applied in batches of 100 clocks per slice; mode 2 itself is
-  modelled clock by clock.
-* The plant is a lumped model (one temperature, ideal mixing, ideal gas plus
-  water vapour pressure); the trip comparators watch independent trip
-  sensors.
-* A status buffer (74LS244) at port **B0h** was added to the port map so that
-  RESET can check the *live* comparator and E-stop levels.
-* Speed depends on the host: typically 1-3x real time, so the **5x** button
-  runs as fast as the host allows (the achieved factor is shown).
+| Action | How |
+|--------|-----|
+| Make an organ sicker | click it in 3D (shift+click = better), or use the Normal / Mild / Severe / Failure buttons |
+| Ventilator | "Mechanical ventilator" switch |
+| Ready-made cases | Scenarios: Heart attack, Cardiac arrest, Pneumonia, Head injury, Kidney failure, Sepsis |
+| Camera | drag = rotate, scroll = zoom, right-drag = pan; views Room / Patient / Head / Monitor / Ventilator |
+| See the brain | tick "X-ray head" (it also turns on by itself when the brain is failing) |
+| Sound | "Sound" button: beep per heartbeat (pitch drops as SpO₂ drops), alarm tones, flat-line tone |
+| Look inside the CPUs | right panel: 8086 registers, the memory block 1000:0F00, 8085 mailbox, alarm bytes, registers, T-states |
 
-See `docs/architecture.md` for the block diagram, address decoding
-(even ports, 74LS138 on A3-A7) and the interrupt sequences of both CPUs.
+Things to try:
+* **Cardiac arrest** (heart = Failure): flat line, no BP, no SpO₂, red alarm, grey skin.
+* **Head injury** (brain = Failure) with the ventilator **off**: breathing stops (RR 0) and SpO₂ falls.
+  Switch the ventilator **on**: RR becomes 14 and SpO₂ recovers. The slow pulse and high BP
+  (Cushing's reflex) remain.
+* **Pneumonia** (lungs = Failure): the ventilator only gets SpO₂ back to about 83 %.
+* **Liver failure**: low BP, fast heart, the skin turns yellow (jaundice).
+
+## How the assembly works
+
+### 8086: `asm8086/vitals.asm` (assembled by NASM with `cpu 8086`)
+
+Memory (segment 1000h):
+
+| address | contents |
+|---------|----------|
+| 0F00-0F04 | inputs: HEART, LUNG, KIDNEY, LIVER, BRAIN levels (0 normal ... 3 failure) |
+| 0F05 | input: ventilator 0/1 |
+| 0F10-0F16 | outputs: HR, SYS, DIA, MAP, SpO₂, RR, RHYTHM (0 normal, 1 fast, 2 slow, 3 irregular, 4 asystole) |
+| 0F20-0F29 | state: current value of each vital (words) |
+| 0F30-0F39 | state: target value of each vital (words) |
+| 0F42 | state: random-number seed |
+
+Every run:
+1. `COMPUTE_TARGETS`: target = normal value + effect of every organ, read from
+   a 100-byte table `EFFECT[vital][organ][level]` (nested loops, `CBW`, signed add).
+2. `APPLY_VENTILATOR`: breathing rate = 14; half of the lung oxygen loss (`SAR`)
+   and all of the brain (apnoea) oxygen loss are removed.
+3. `LIMIT_TARGETS`: `CLAMP` with signed compares (`JL`/`JG`); DIA kept 15 below SYS.
+4. `CHECK_ARREST`: heart level 3 sets HR, BP and SpO₂ to 0 at once.
+5. `SMOOTH`: each value moves ¼ of the way to its target per second (`SAR` by `CL`).
+6. `WRITE_OUTPUTS`: adds ±1 noise from a 16-bit LFSR via `XLAT`; MAP = (SYS + 2·DIA) / 3 with `DIV`.
+7. `CLASSIFY_RHYTHM`: chooses the ECG shape. Then `HLT`.
+
+### 8085: `asm8085/alarm.asm` (assembled by `tools/asm8085.py`)
+
+The 8086 outputs are copied to 2000h-2006h. The program compares each vital
+with warning and critical limits (`CPI` + `JC`/`JNC`), builds an alarm-bit byte
+in B and the level in C (`WARNING` / `CRITICAL` subroutines), then stores
+ALEVEL (2010h), ABITS (2011h) and ACOUNT (2012h, critical runs in a row) and halts.
+
+| vital | warning | critical |
+|-------|---------|----------|
+| heart rate | < 50 or > 120 | < 40 or > 150 |
+| systolic BP | < 90 or > 160 | < 80 or > 200 |
+| SpO₂ | < 92 | < 85 |
+| respiration | < 10 or > 25 | < 6 or > 35 |
+| rhythm | irregular | asystole |
+
+## How it is built
+
+| path | what |
+|------|------|
+| `asm8086/vitals.asm` | 8086 program (the patient model) |
+| `asm8085/alarm.asm` | 8085 program (the alarm checker) |
+| `tools/build.py` | runs NASM and the 8085 assembler, writes `web/js/firmware.js` (the machine code bytes) |
+| `tools/asm8085.py` | two-pass 8085 assembler (labels, ORG, EQU, DB, DW, DS) |
+| `tools/serve.py` | local web server |
+| `web/js/emu8086.js`, `web/js/emu8085.js` | CPU emulators that run the machine code in the browser |
+| `web/js/machine.js` | the once-per-second cycle and the shared mailbox |
+| `web/js/scene.js` | 3D room, patient, organs, ventilator, IV stands (Three.js) |
+| `web/js/monitor.js` | bedside monitor screen: draws the CPU results as waveforms and numbers |
+| `sim/cpu8085.py`, `tests/` | reference 8085 emulator and the test suite |
+
+**Tests (140):** both programs' behaviour, every alarm limit, the 8085
+emulator and assembler, NASM rejecting non-8086 instructions, and an
+equivalence test. That test runs all 2,048 input combinations plus 1,000
+random seconds through the browser emulators (under Node.js) and through
+Unicorn (a real x86 emulator) plus the Python 8085 emulator. The memory and
+alarm bytes must match exactly.
+
+The JavaScript only draws: waveform shapes come from the heart rate and
+rhythm the 8086 returned, and colours and banners from the 8085 alarm. Every
+number on the monitor comes from the processors.
+
+Simplifications: the physiology is a teaching model (table of effects, not a
+medical simulation); the CPUs run once per second rather than continuously;
+the 3D body is built from simple shapes.
