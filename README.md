@@ -4,6 +4,11 @@
 patient's vital signs are computed by real **8086** machine code and the
 alarm is raised by real **8085** machine code.*
 
+<!-- Demo placeholder: record a short GIF of the 3D monitor, save it as
+docs/demo.gif, then replace this comment with:
+![3D ICU room: a heart-failure scenario drives the 8086 vitals and the 8085 alarm](docs/demo.gif)
+-->
+
 A patient lies on an ICU bed with a cut-away view of the heart, lungs, liver,
 kidneys and (X-ray) brain. Make any organ fail, or switch the ventilator on
 or off, and watch the bedside monitor react: heart rate, blood pressure,
